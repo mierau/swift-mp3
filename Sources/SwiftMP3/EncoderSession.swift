@@ -418,28 +418,14 @@ public struct EncoderSession {
     }
   }
 
-  /// Lowpass frequency for a bitrate: 10% above LAME's bandwidth table for stereo, which
-  /// scored better on ViSQOL at every bitrate tested (96-320 kbps).
+  /// Lowpass frequency for a bitrate. Bandwidth grows with the bits available and levels
+  /// off toward 22.5 kHz, so low bitrates spend their bits where hearing is most sensitive
+  /// and high bitrates keep nearly the full band.
   static func lowpassFrequency(kbps: Int, channels: Int, sampleRate: Int) -> Double {
-    let table: [(Int, Double)] = [
-      (8, 2000), (16, 3700), (24, 3900), (32, 5500), (40, 7000), (48, 7500), (56, 10_000),
-      (64, 11_000), (80, 13_500), (96, 15_100), (112, 15_600), (128, 17_000), (160, 17_500),
-      (192, 18_600), (224, 19_400), (256, 19_700), (320, 20_500),
-    ]
     // A mono stream gets the bandwidth of a stereo stream with twice the bitrate.
     let equivalent = Double(channels == 1 ? kbps * 2 : kbps)
-    var cutoff = table.last!.1
-    if equivalent <= Double(table[0].0) {
-      cutoff = table[0].1
-    } else {
-      for i in 1..<table.count where equivalent <= Double(table[i].0) {
-        let (k0, f0) = table[i - 1]
-        let (k1, f1) = table[i]
-        cutoff = f0 + (f1 - f0) * (equivalent - Double(k0)) / Double(k1 - k0)
-        break
-      }
-    }
-    return min(cutoff * 1.1, Double(sampleRate) / 2)
+    let cutoff = 22_500 * (1 - exp(-equivalent / 75))
+    return min(cutoff, Double(sampleRate) / 2)
   }
 
   // MARK: - Frame encoding
@@ -471,9 +457,8 @@ public struct EncoderSession {
     }
 
     var useMidSide = false
-    var sideRatio = [Float](repeating: 0.5, count: granules)
     if options.mode == .jointStereo {
-      (useMidSide, sideRatio) = decideMidSide(&masking, intensityBand: intensity?.band)
+      useMidSide = decideMidSide(&masking, intensityBand: intensity?.band)
     }
 
     // Bitrate and frame size.
@@ -551,8 +536,7 @@ public struct EncoderSession {
           maxReservoir: maxReservoir,
           perceptualEntropy: pe,
           averageEntropy: max(averageEntropy, 1),
-          sideRatio: useMidSide ? sideRatio[gr] : nil,
-          constantBitrate: !options.vbr
+          midSide: useMidSide
         )
         var row = [GranuleInfo]()
         for ch in 0..<channels {
@@ -640,38 +624,29 @@ public struct EncoderSession {
     }
   }
 
-  /// Converts the frame to mid/side when that needs fewer bits. Returns whether it did,
-  /// and each granule's share of energy in the side channel.
+  /// Converts the frame to mid/side when that needs fewer bits. Returns whether it did.
   ///
   /// From `intensityBand` up, the left channel already carries both channels and the right
   /// channel is silent, so those bands stay as they are.
-  private mutating func decideMidSide(_ masking: inout [[MaskingResult]], intensityBand: Int?) -> (Bool, [Float]) {
+  private mutating func decideMidSide(_ masking: inout [[MaskingResult]], intensityBand: Int?) -> Bool {
     let granules = format.granules
-    guard (0..<granules).allSatisfy({ blockTypes[$0][0] == blockTypes[$0][1] }) else {
-      return (false, [Float](repeating: 0.5, count: granules))
-    }
+    guard (0..<granules).allSatisfy({ blockTypes[$0][0] == blockTypes[$0][1] }) else { return false }
     let scale = Float(0.5).squareRoot()
     var mid = [[Float]]()
     var side = [[Float]]()
     var midSideMasking = [[MaskingResult]]()
-    var ratios = [Float]()
     var entropyLR: Float = 0
     var entropyMS: Float = 0
     let limit = intensityBand.map { format.longBands[$0] } ?? 576
     for gr in 0..<granules {
       var m = spectra[gr][0]
       var s = spectra[gr][1]
-      var midEnergy: Float = 0
-      var sideEnergy: Float = 0
       for i in 0..<limit {
         let l = spectra[gr][0][i]
         let r = spectra[gr][1][i]
         m[i] = (l + r) * scale
         s[i] = (l - r) * scale
-        midEnergy += m[i] * m[i]
-        sideEnergy += s[i] * s[i]
       }
-      ratios.append(midEnergy + sideEnergy > 0 ? sideEnergy / (midEnergy + sideEnergy) : 0.5)
 
       // Mid and side share the stricter of the left and right thresholds.
       let left = masking[gr][0]
@@ -687,13 +662,13 @@ public struct EncoderSession {
       side.append(s)
       midSideMasking.append(ms)
     }
-    guard entropyMS < entropyLR else { return (false, ratios) }
+    guard entropyMS < entropyLR else { return false }
     for gr in 0..<granules {
       spectra[gr][0] = mid[gr]
       spectra[gr][1] = side[gr]
     }
     masking = midSideMasking
-    return (true, ratios)
+    return true
   }
 
   /// Masking result of `spectrum` under `allowedNoise`, with its energy and perceptual entropy.
@@ -850,62 +825,39 @@ public struct EncoderSession {
     return model.shortBands[b / 3 + 1] - model.shortBands[b / 3]
   }
 
-  /// Distributes a granule's bits between channels (after LAME's reservoir and `on_pe` logic).
+  /// Bit targets for each channel of one granule.
+  ///
+  /// A granule is as hard to code as its hardest channel, measured by perceptual entropy
+  /// against the running average. A typical granule gets the mean bits per granule, and a
+  /// harder one borrows in proportion from the bit reservoir, up to all it holds. Bits the
+  /// reservoir couldn't hold afterwards are spent rather than lost to stuffing.
+  ///
+  /// Left and right share the budget equally. Mid and side share it by entropy, with a
+  /// floor of half the average, since the side channel often needs much less.
   static func allocateBits(
     meanBits: Int,
     reservoir: Int,
     maxReservoir: Int,
     perceptualEntropy pe: [Float],
     averageEntropy: Float,
-    sideRatio: Float?,
-    constantBitrate: Bool
+    midSide: Bool
   ) -> [Int] {
     let channels = pe.count
-    var target = meanBits
-    var add = 0
-    if reservoir > maxReservoir * 9 / 10 {
-      add = reservoir - maxReservoir * 9 / 10
-      target += add
-    } else if constantBitrate && maxReservoir > 0 {
-      // Save a little in easy granules to build up the reservoir.
-      target -= meanBits / 10
-    }
-    let extra = max(0, min(reservoir, maxReservoir * 6 / 10) - add)
+    let available = meanBits + max(reservoir, 0)
+    let demand = max(pe.max()! / averageEntropy, 1)
+    let wanted = Int(min(Float(meanBits) * demand, Float(available)))
+    let overflow = reservoir + meanBits - maxReservoir
+    let total = min(max(wanted, overflow), available, 4095 * channels)
 
-    let perChannel = target / channels
-    var bits = [Int](repeating: 0, count: channels)
-    var extras = [Int](repeating: 0, count: channels)
-    var totalExtra = 0
-    for ch in 0..<channels {
-      bits[ch] = min(4095, perChannel)
-      var e = Int(Float(bits[ch]) * pe[ch] / averageEntropy) - bits[ch]
-      e = min(max(e, 0), meanBits * 3 / 4)
-      e = min(e, 4095 - bits[ch])
-      extras[ch] = e
-      totalExtra += e
-    }
-    if totalExtra > extra && totalExtra > 0 {
-      for ch in 0..<channels {
-        extras[ch] = extra * extras[ch] / totalExtra
-      }
-    }
-    for ch in 0..<channels {
-      bits[ch] += extras[ch]
-    }
-
-    // Give the mid channel more of the bits when the side channel is quiet.
-    if let ratio = sideRatio, channels == 2 {
-      let factor = min(max(0.33 * (0.5 - ratio) / 0.5, 0), 0.5)
-      var move = Int(factor * 0.5 * Float(bits[0] + bits[1]))
-      move = max(0, min(move, 4095 - bits[0]))
-      if bits[1] >= 125 {
-        if bits[1] - move > 125 {
-          bits[0] += move
-          bits[1] -= move
-        } else {
-          bits[0] += bits[1] - 125
-          bits[1] = 125
-        }
+    let weights = midSide ? pe.map { $0 + 0.5 * averageEntropy } : [Float](repeating: 1, count: channels)
+    let weightSum = weights.reduce(0, +)
+    var bits = weights.map { Int(Float(total) * $0 / weightSum) }
+    // A channel holds at most 4095 bits; the other channel takes any excess.
+    for ch in 0..<channels where bits[ch] > 4095 {
+      let excess = bits[ch] - 4095
+      bits[ch] = 4095
+      for other in 0..<channels where other != ch {
+        bits[other] = min(4095, bits[other] + excess)
       }
     }
     return bits
