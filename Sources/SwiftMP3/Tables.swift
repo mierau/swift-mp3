@@ -1,7 +1,8 @@
 // SwiftMP3
 // Tables.swift
 //
-// Layer III constants from ISO/IEC 11172-3 (MPEG-1) and 13818-3 (MPEG-2 and 2.5).
+// Layer III constants from ISO/IEC 11172-3 (MPEG-1) and 13818-3 (MPEG-2). MPEG-2.5 is not
+// part of either standard. PROVENANCE.md lists where every table comes from.
 
 enum MPEG {
   static let samplesPerGranule = 576
@@ -138,7 +139,9 @@ struct StreamFormat {
   /// Largest `main_data_begin`, in bytes.
   var maxMainDataBegin: Int { isMPEG1 ? 511 : 255 }
 
-  /// Scalefactor band boundaries (ISO/IEC 11172-3 Table B.8, 13818-3 Table B.2).
+  /// Scalefactor band boundaries: ISO/IEC 11172-3 Table B.8 for 32 to 48 kHz and 13818-3
+  /// Table B.2 for 16 to 24 kHz. The 8, 11.025 and 12 kHz (MPEG-2.5) bands aren't in either
+  /// standard; they follow the de facto tables that decoders share.
   private static func bands(sampleRate: Int) -> (long: [Int], short: [Int]) {
     switch sampleRate {
     case 48_000:
