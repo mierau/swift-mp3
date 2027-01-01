@@ -388,6 +388,8 @@ swift run -c release mp3encode --help    # command-line encoder
 
 `SwiftMP3Benchmark --hashes` also prints a hash of each encode, to check that a change leaves the output byte-for-byte the same.
 
+`python3 Scripts/check_tables.py` compares the format's tables (Huffman codes, scalefactor bands, analysis window and the rest) entry by entry with four published MP3 implementations. [PROVENANCE.md](PROVENANCE.md) lists where each table comes from.
+
 ## License
 
 MIT License. See [LICENSE](LICENSE) for details.

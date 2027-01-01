@@ -162,6 +162,12 @@ struct Quantizer {
     searchRegions = quality <= 5
   }
 
+  #if DEBUG
+  /// Debug builds only: receives every long-block granule the quantizer returns, with
+  /// its region layout, so a test can measure the encoder's real output.
+  nonisolated(unsafe) static var observer: ((GranuleInfo, RegionLayout) -> Void)?
+  #endif
+
   /// Quantizes one granule within `maxBits` (part 2 + part 3).
   mutating func quantize(
     spectrum: UnsafePointer<Float>,
@@ -187,13 +193,17 @@ struct Quantizer {
           allowsPreflag: allowsPreflag,
           allowedNoise: allowedNoise
         )
-        return work.run(
+        let info = work.run(
           spectrum: spectrum,
           blockType: blockType,
           maxBits: maxBits,
           iterations: iterations,
           searchRegions: searchRegions
         )
+        #if DEBUG
+        if info.blockType == .normal { Self.observer?(info, regions) }
+        #endif
+        return info
       }
     }
   }
@@ -224,7 +234,11 @@ extension Quantizer {
           allowsPreflag: allowsPreflag,
           allowedNoise: allowedNoise
         )
-        return work.runTransparent(spectrum: spectrum, blockType: blockType, searchRegions: searchRegions)
+        let info = work.runTransparent(spectrum: spectrum, blockType: blockType, searchRegions: searchRegions)
+        #if DEBUG
+        if let info, info.blockType == .normal { Self.observer?(info, regions) }
+        #endif
+        return info
       }
     }
   }
