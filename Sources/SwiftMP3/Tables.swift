@@ -16,12 +16,23 @@ enum MPEG {
   /// Pre-emphasis table applied to long-block scalefactors when `preflag` is set.
   static let pretab = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 3, 2, 0]
 
-  /// Default `(region0_count, region1_count)` by number of bands in the big-values region.
-  static let subdivision: [(Int, Int)] = [
-    (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 1), (1, 1), (1, 1),
-    (1, 2), (2, 2), (2, 3), (2, 3), (3, 4), (3, 4), (3, 4), (4, 5),
-    (4, 5), (4, 6), (5, 6), (5, 6), (5, 7), (6, 7), (6, 7),
-  ]
+  /// Default `(region0_count, region1_count)` by the number of long bands the big-values
+  /// region spans, used when the encoder doesn't search for the best split.
+  static let subdivision: [(Int, Int)] = (0...22).map { defaultRegions(bands: $0) }
+
+  /// Fractions of the big-values bands that end region 0 and region 1. Measured, not from
+  /// the standard: they minimize the Huffman bits of real encodes (`RegionSplitTests`).
+  static let regionFractions = (region0: 0.36, region1: 0.74)
+
+  /// Region 0 takes the first 36% of `bands` and region 1 runs to 74% of them, rounded to
+  /// whole bands, each region at least one band and within the counts the side
+  /// information can hold (16 and 8 bands).
+  static func defaultRegions(bands: Int, fractions: (region0: Double, region1: Double) = regionFractions) -> (Int, Int) {
+    guard bands >= 3 else { return (0, 0) }
+    let end0 = min(16, max(1, Int((fractions.region0 * Double(bands)).rounded())))
+    let end1 = max(end0 + 1, min(end0 + 8, bands - 1, Int((fractions.region1 * Double(bands)).rounded())))
+    return (end0 - 1, end1 - end0 - 1)
+  }
 }
 
 /// MPEG audio version: sets the sample rates, bitrates, and frame layout.
